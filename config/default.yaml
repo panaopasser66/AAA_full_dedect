@@ -41,3 +41,16 @@ detector:
   distance_tolerance_px: 4
   y_tolerance_px: 3
   threshold_sigma: 4
+
+# 三位置链式 defect 检测（离线，run_three_position 使用）
+three_position_detector:
+  expected_d10_px: 16
+  expected_d05_px: 8
+  d10_tolerance_px: 4
+  d05_tolerance_px: 3
+  y_tolerance_px: 3
+  threshold_score: 2.0
+  edge_margin_px: 30
+  max_candidates: 100
+  smooth_sigma: 0.8
+  bg_sigma: 20

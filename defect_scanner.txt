@@ -1,0 +1,343 @@
+你现在继续在 `AAA_full_dedect` 仓库里工作。上一阶段已经完成扫描 dry-run 骨架。现在不要接真实轴、不要接相机、不要接 X-ray。这次只做离线 defect 检测模块。
+
+用户现在有三张同一区域、水平移动后的平均图：
+
+```text
+data/samples/three_position/AVG0.00.tif
+data/samples/three_position/AVG0.10.tif
+data/samples/three_position/AVG0.15.tif
+```
+
+含义：
+
+```text
+AVG0.00：初始位置
+AVG0.10：水平移动 0.10 mm 后
+AVG0.15：在 0.10 mm 基础上继续移动 0.05 mm 后，总移动 0.15 mm
+```
+
+已知实验规律：
+
+```text
+水平移动 0.10 mm 时，真实 defect 在差分图中形成水平黑白点对，距离约 16 px。
+水平移动 0.05 mm 时，点对距离约 8 px。
+水平移动 0.15 mm 时，点对距离约 24 px。
+```
+
+所以需要构造：
+
+```python
+D10 = AVG0.10 - AVG0.00   # expected distance ≈ 16 px
+D05 = AVG0.15 - AVG0.10   # expected distance ≈ 8 px
+D15 = AVG0.15 - AVG0.00   # expected distance ≈ 24 px
+```
+
+真 defect 的链式规律：
+
+假设 defect 随水平移动向右，某个 defect 在初始图中的位置为 x0，那么：
+
+```text
+D10 中应在 x0 和 x0 + d10 出现一黑一白点；
+D05 中应在 x0 + d10 和 x0 + d10 + d05 出现一黑一白点；
+D15 中应在 x0 和 x0 + d10 + d05 出现一黑一白点。
+```
+
+其中：
+
+```text
+d10 ≈ 16 px
+d05 ≈ 8 px
+d15 = d10 + d05 ≈ 24 px
+```
+
+注意：黑白顺序可能因为差分方向而相反，所以算法要同时支持两种极性。
+
+请新增这个子模块：
+
+```text
+src/wafer_scanner/processing/defect_finder/
+  __init__.py
+  diff_builder.py
+  pair_detector.py
+  chain_detector.py
+  review_writer.py
+  run_three_position.py
+```
+
+# 1. diff_builder.py
+
+实现：
+
+```python
+load_image(path) -> np.ndarray
+save_diff_image(path, arr)
+build_three_diffs(img0, img10, img15, saturation_threshold=4000)
+```
+
+要求：
+
+* 用 tifffile 优先读取；没有 tifffile 时用 PIL fallback；
+* 图像转为 float32；
+* 输出：
+
+  * D10 = img10 - img0
+  * D05 = img15 - img10
+  * D15 = img15 - img0
+* 构造 valid_mask：
+
+  * valid_mask = (img0 < 4000) & (img10 < 4000) & (img15 < 4000)
+* 返回 `D10, D05, D15, valid_mask`。
+* 保存差分图时允许 float32 tif，也可以额外保存可视化 png。
+
+# 2. pair_detector.py
+
+实现基础工具函数：
+
+```python
+robust_zscore(D, valid_mask=None, smooth_sigma=0.8, bg_sigma=20) -> np.ndarray
+```
+
+处理逻辑：
+
+* 对差分图做轻微 Gaussian smooth；
+* 再减去大尺度 Gaussian background；
+* 用 median + MAD 估计噪声；
+* 返回 robust z-score 图；
+* invalid 区域置 0 或 nan，但后续 detector 不允许在 invalid 区域检测。
+
+还要实现：
+
+```python
+score_pair_at(Z, y, x_left, x_right, polarity)
+```
+
+其中 polarity 支持两种：
+
+```text
+"neg-pos"：左负右正
+"pos-neg"：左正右负
+```
+
+返回这个 pair 的强度分数。
+
+# 3. chain_detector.py
+
+实现核心函数：
+
+```python
+detect_three_position_chains(
+    D10,
+    D05,
+    D15,
+    valid_mask,
+    expected_d10=16,
+    expected_d05=8,
+    d10_tolerance=4,
+    d05_tolerance=3,
+    y_tolerance=3,
+    threshold_score=2.0,
+    edge_margin=30,
+    max_candidates=100,
+)
+```
+
+算法要求：
+
+1. 先把 D10、D05、D15 分别转成 robust z-score：
+
+   * Z10
+   * Z05
+   * Z15
+
+2. 搜索 d10 和 d05 的小范围：
+
+   * d10 in [expected_d10 - d10_tolerance, expected_d10 + d10_tolerance]
+   * d05 in [expected_d05 - d05_tolerance, expected_d05 + d05_tolerance]
+   * d15 = d10 + d05
+
+3. 对每一个候选位置 `(x0, y)`，检查六个点：
+
+```text
+D10: x0, x0+d10
+D05: x0+d10, x0+d10+d05
+D15: x0, x0+d10+d05
+```
+
+4. 对两种极性都打分：
+
+极性 A：
+
+```text
+D10: x0 负，x0+d10 正
+D05: x0+d10 负，x0+d15 正
+D15: x0 负，x0+d15 正
+```
+
+极性 B 反过来：
+
+```text
+D10: x0 正，x0+d10 负
+D05: x0+d10 正，x0+d15 负
+D15: x0 正，x0+d15 负
+```
+
+5. 分数用六个点的 weakest-link 思路：
+
+   * 先取六个点中符合极性后的最小 z 值；
+   * 再加一点平均 z 值作为补充；
+   * 避免只有一两个点很强但链条不完整的假阳性。
+
+6. 候选点必须满足：
+
+   * 六个点都在 valid_mask 内；
+   * 距离图像边缘大于 edge_margin；
+   * score 大于 threshold_score；
+   * 输出前做非极大值抑制，避免同一个 defect 重复输出很多次。
+
+7. 输出 list[dict]，每个 candidate 至少包含：
+
+```python
+{
+    "rank": int,
+    "x0": float,
+    "y": float,
+    "d10": float,
+    "d05": float,
+    "d15": float,
+    "polarity": "neg-pos" or "pos-neg",
+    "score": float,
+    "points": {
+        "D10_left": [x0, y],
+        "D10_right": [x0+d10, y],
+        "D05_left": [x0+d10, y],
+        "D05_right": [x0+d15, y],
+        "D15_left": [x0, y],
+        "D15_right": [x0+d15, y],
+    }
+}
+```
+
+# 4. review_writer.py
+
+实现：
+
+```python
+save_candidates_csv(candidates, path)
+save_review_png(img0, img10, img15, D10, D05, D15, candidates, out_path, max_show=20)
+save_candidate_crops(img0, img10, img15, D10, D05, D15, candidates, out_dir, crop_size=80)
+```
+
+review 图要求：
+
+* 每个候选显示三张差分局部：
+
+  * D10
+  * D05
+  * D15
+* 用不同颜色标注对应点：
+
+  * D10 标注 x0 和 x0+d10；
+  * D05 标注 x0+d10 和 x0+d15；
+  * D15 标注 x0 和 x0+d15；
+* 标题写 candidate rank、x0、y、d10、d05、score、polarity。
+
+# 5. run_three_position.py
+
+实现命令行入口：
+
+```bash
+PYTHONPATH=src python -m wafer_scanner.processing.defect_finder.run_three_position \
+  --img0 data/samples/three_position/AVG0.00.tif \
+  --img10 data/samples/three_position/AVG0.10.tif \
+  --img15 data/samples/three_position/AVG0.15.tif \
+  --out data/results/three_position_test \
+  --config config/default.yaml
+```
+
+输出：
+
+```text
+data/results/three_position_test/
+  D10.tif
+  D05.tif
+  D15.tif
+  candidates.csv
+  review.png
+  crops/
+  summary.txt
+```
+
+summary.txt 里写：
+
+```text
+输入图像路径
+图像尺寸
+D10/D05/D15 的 min/max/percentile
+valid_mask 占比
+候选数量
+top 10 candidates
+```
+
+# 6. 配置文件
+
+在 `config/default.yaml` 里增加：
+
+```yaml
+three_position_detector:
+  expected_d10_px: 16
+  expected_d05_px: 8
+  d10_tolerance_px: 4
+  d05_tolerance_px: 3
+  y_tolerance_px: 3
+  threshold_score: 2.0
+  edge_margin_px: 30
+  max_candidates: 100
+  smooth_sigma: 0.8
+  bg_sigma: 20
+```
+
+# 7. 测试
+
+新增：
+
+```text
+tests/test_three_position_detector_synthetic.py
+```
+
+构造 100×150 的 synthetic D10/D05/D15：
+
+```text
+x0=40, y=50
+d10=16
+d05=8
+d15=24
+```
+
+放入完整链式点对：
+
+```text
+D10: x0 负，x0+16 正
+D05: x0+16 负，x0+24 正
+D15: x0 负，x0+24 正
+```
+
+加入少量随机噪声，要求 detector 至少检出一个 candidate，并且 top candidate 的 x0、y、d10、d05 接近真值。
+
+# 8. 注意事项
+
+* 不要接真实轴；
+* 不要接真实相机；
+* 不要控制 X-ray；
+* 不要做 GUI；
+* 不要做深度学习；
+* 不要修改 `axis_control/smc600_controller.py`；
+* 不要把图像路径写死；
+* 先保证这三张图能跑出 candidates.csv 和 review.png。
+
+完成后请输出：
+
+1. 新增/修改文件列表；
+2. 运行命令；
+3. 测试命令；
+4. top candidates 简要结果；
+5. review.png 输出路径。
