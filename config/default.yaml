@@ -1,0 +1,43 @@
+# 碳化硅半片晶圆自动扫描 —— 默认配置
+#
+# 当前阶段：dry-run + 模拟平台（代码机开发，不接真实硬件）。
+# 严禁在代码机上把 dry_run / use_mock_stage 改成连接真实控制卡。
+
+runtime:
+  dry_run: true          # 透传给 SMC600Controller，只打印不发指令
+  use_mock_stage: true   # true=用 MockStage；false=用 SMC600StageAdapter（真实/dry_run）
+
+stage:
+  axis_x: 2              # X 水平轴，正方向在图像中向右
+  axis_y: 3              # Y 上下轴，正方向在图像中向上
+  pair_shift_mm: 0.1     # A->B 之间 X 方向的微移（约对应 16 px）
+  step_x_mm: 10.0        # view 网格 X 步距
+  step_y_mm: 7.5         # view 网格 Y 步距
+  settle_time_s: 0.5     # 移动到位后的稳定等待
+  allowed_axes: [2, 3]   # 扫描只允许这两个轴
+  max_single_move_mm:    # 单次最大位移上限（mm），由适配器读取，不写死
+    "2": 12.0
+    "3": 9.0
+
+smc600:
+  card_no: 0
+  link: ethernet
+  address: "192.168.5.11"
+  baudrate: 115200
+
+camera:
+  exposure_ms: 150
+  frames: 500
+
+image:
+  width: 2048
+  height: 1544
+  pixel_size_mm: 0.00625
+  saturation_threshold: 4000   # A>=4000 或 B>=4000 视为无效（晶圆外过曝区）
+  skip_saturation_ratio: 0.95  # 饱和像素占比超过该值的 view 视为无效
+
+detector:
+  expected_pair_distance_px: 16  # 0.1 mm 对应约 16 px
+  distance_tolerance_px: 4
+  y_tolerance_px: 3
+  threshold_sigma: 4

@@ -1,0 +1,198 @@
+你现在接手一个 Windows 下基于 SMC600 系列运动控制卡的 Python 项目。请先不要直接大改代码，先完成代码审查和重构方案，然后再按步骤修改。
+
+项目中重要文件如下：
+
+1. `SMC600系列用户手册V2.2-20200817.pdf`
+
+   * 阅读其中关于轴配置、脉冲当量、回零、限位、速度/加减速、脉冲+方向模式的说明。
+
+2. `coding_API.pdf`
+
+   * 阅读其中 Python/ctypes 调用 LTSMC.dll 的函数说明。
+   * 重点找这些功能对应的 API：
+
+     * 初始化控制卡
+     * 关闭控制卡
+     * 设置脉冲当量
+     * 设置速度曲线
+     * 相对移动
+     * 绝对移动
+     * 停止运动
+     * 查询运动是否完成
+     * 获取当前位置
+     * 清零当前位置
+     * 回零
+     * 限位/报警状态读取
+
+3. `final3.py`
+
+   * 这是之前实现的控制轴程序，但脉冲当量有 bug，结构也不够清晰。
+   * 请分析它现在到底是使用 unit 接口，还是 pulse 接口。
+   * 不允许同时“设置脉冲当量”又“手动乘脉冲当量”造成重复换算。
+
+4. `LTSMC.dll`
+
+   * 这是实际调用的 DLL，不要修改它，只能通过 ctypes 封装调用。
+
+请根据以下轴参数重构程序。控制卡轴编号按 0、1、2、3 处理，其中界面里的第四轴对应代码里的 axis=3：
+
+```python
+AXIS_CONFIG = {
+    0: {
+        "name": "axis0",
+        "pulse_equiv": 1000,
+        "start_vel": 0,
+        "move_vel": 50,
+        "stop_vel": 10,
+        "acc_time": 0.1,
+        "dec_time": 0.1,
+        "s_time": 0,
+        "home_mode": "一次回零",
+        "home_dir": 1,
+    },
+    1: {
+        "name": "axis1",
+        "pulse_equiv": 10000,
+        "start_vel": 0,
+        "move_vel": 10,
+        "stop_vel": 10,
+        "acc_time": 0.2,
+        "dec_time": 0.2,
+        "s_time": 0.1,
+        "home_mode": "一次回零+反找",
+        "home_dir": -1,
+    },
+    2: {
+        "name": "axis2",
+        "pulse_equiv": 50000,
+        "start_vel": 0,
+        "move_vel": 10,
+        "stop_vel": 10,
+        "acc_time": 0.2,
+        "dec_time": 0.2,
+        "s_time": 0.5,
+        "home_mode": "两次回零",
+        "home_dir": -1,
+    },
+    3: {
+        "name": "axis3_or_4th_axis",
+        "pulse_equiv": 25000,
+        "start_vel": 0,
+        "move_vel": 10,
+        "stop_vel": 10,
+        "acc_time": 0.2,
+        "dec_time": 0.2,
+        "s_time": 0,
+        "home_mode": "两次回零",
+        "home_dir": -1,
+    },
+}
+```
+
+请实现一个更稳的控制轴程序，要求如下：
+
+一、底层封装
+
+新建 `smc600_controller.py`，用 `ctypes.WinDLL` 加载 `LTSMC.dll`。
+所有 DLL 函数都必须显式设置 `argtypes` 和 `restype`。
+每次调用 DLL 后都要检查返回值。如果返回值表示错误，需要抛出异常并打印函数名、参数、返回码。
+
+二、统一单位
+
+优先使用 SMC API 的 unit 接口。
+如果 coding_API.pdf 中存在类似 `set_equiv`、`set_profile_unit`、`pmove_unit`、`get_position_unit` 的接口，就统一使用它们。
+初始化时对每个轴设置一次 `pulse_equiv`，后续移动函数传入的距离统一使用用户单位，例如 mm 或 degree。
+不要在业务层手动乘脉冲当量。
+
+如果文档确认只能使用 pulse 接口，则必须在一个单独函数中转换：
+
+```python
+def unit_to_pulse(axis: int, value: float) -> int:
+    return round(value * AXIS_CONFIG[axis]["pulse_equiv"])
+```
+
+不允许在代码各处散落 `* 1000`、`* 10000`、`* 50000` 这种写法。
+
+三、暴露高层 API
+
+请实现这些方法：
+
+```python
+class SMC600Controller:
+    def open(self): ...
+    def close(self): ...
+    def configure_all_axes(self): ...
+    def configure_axis(self, axis: int): ...
+    def get_position(self, axis: int) -> float: ...
+    def set_position_zero(self, axis: int): ...
+    def move_relative(self, axis: int, distance: float, wait: bool = True): ...
+    def move_absolute(self, axis: int, position: float, wait: bool = True): ...
+    def wait_done(self, axis: int, timeout_s: float = 30): ...
+    def stop_axis(self, axis: int): ...
+    def stop_all(self): ...
+```
+
+四、安全限制
+
+必须加入安全保护：
+
+1. 每次移动前检查 axis 是否在 0、1、2、3。
+2. 每次移动前检查距离是否超过单次最大移动量。
+3. 默认不允许大距离移动。
+4. 对 0.05 mm、0.1 mm 这种实验小步移动要支持。
+5. 每次移动后读取当前位置并记录。
+6. 如果超时未停止，立即 stop_axis。
+7. 如果 API 支持读取限位/报警状态，移动前后都要检查。
+8. 不要默认自动回零，回零必须单独调用，避免设备误动作。
+
+五、日志
+
+每次移动都写入一个 csv 或 jsonl 日志，字段至少包括：
+
+```text
+time
+axis
+command_type
+target_or_delta
+pulse_equiv
+before_position
+after_position
+return_code
+duration_s
+success
+error_message
+```
+
+六、测试脚本
+
+请新建 `test_move_small.py`，只做最小风险测试：
+
+1. 打开控制卡
+2. 配置四个轴
+3. 读取四个轴当前位置
+4. 对指定轴执行 +0.05 用户单位相对移动
+5. 等待停止
+6. 读取当前位置
+7. 再执行 -0.05 用户单位移动回原位
+8. 保存日志
+9. 关闭控制卡
+
+测试脚本里必须有明显的配置项：
+
+```python
+TEST_AXIS = 1
+TEST_DELTA = 0.05
+DRY_RUN = True
+```
+
+初始默认 `DRY_RUN=True`，只打印即将调用的 DLL 函数，不真正移动。确认无误后再改成 `False`。
+
+七、输出要求
+
+请先输出：
+
+1. 你从 `coding_API.pdf` 找到的关键函数名和函数签名。
+2. 你判断 final3.py 的脉冲当量 bug 在哪里。
+3. 你准备采用 unit 接口还是 pulse 接口，为什么。
+4. 修改文件列表。
+5. 然后再开始写代码。
