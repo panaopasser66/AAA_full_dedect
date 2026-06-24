@@ -1,23 +1,41 @@
 # 碳化硅半片晶圆自动扫描 —— 默认配置
 #
-# 当前阶段：dry-run + 模拟平台（代码机开发，不接真实硬件）。
-# 严禁在代码机上把 dry_run / use_mock_stage 改成连接真实控制卡。
+# 当前阶段：dry-run + 模拟平台 + 模拟相机（代码机开发，不接真实硬件）。
+# 严禁在代码机上把 dry_run / use_mock_stage / use_mock_camera 改成连接真实硬件。
+#
+# 本版本目标：固定 axis3（Y）高度，只沿 axis2（X）扫一条水平线，
+# 保存每个 view 的 A/B/D 图与 metadata。不动 axis3、不控 X-ray、不做完整 1/4 圆扫描。
 
 runtime:
-  dry_run: true          # 透传给 SMC600Controller，只打印不发指令
-  use_mock_stage: true   # true=用 MockStage；false=用 SMC600StageAdapter（真实/dry_run）
+  dry_run: true           # 透传给 SMC600Controller，只打印不发指令
+  use_mock_stage: true    # true=用 MockStage；false=用 SMC600StageAdapter（真实/dry_run）
+  use_mock_camera: true   # true=用 MockCamera；false=用 MicroManagerCamera
+
+scan:
+  mode: horizontal_line_axis2_only   # 本版本只支持 axis2 单行水平扫描
 
 stage:
   axis_x: 2              # X 水平轴，正方向在图像中向右
-  axis_y: 3              # Y 上下轴，正方向在图像中向上
+  axis_y: 3              # Y 上下轴，正方向在图像中向上；本版本扫描中固定不动
+  axis_x_min_mm: 20.0    # axis2 允许移动下限
+  axis_x_max_mm: 60.0    # axis2 允许移动上限
+  axis_y_min_mm: 10.0    # axis3 允许范围下限（仅用于校验 fixed_y，本版本不移动 axis3）
+  axis_y_max_mm: 150.0   # axis3 允许范围上限
   pair_shift_mm: 0.1     # A->B 之间 X 方向的微移（约对应 16 px）
-  step_x_mm: 10.0        # view 网格 X 步距
-  step_y_mm: 7.5         # view 网格 Y 步距
+  step_x_mm: 5.0         # view 网格 X 步距；第一版用 5mm 更安全（底层单次最大移动 5mm）
+  step_y_mm: 7.5         # 旧网格扫描用的 Y 步距（本版本单行扫描不使用）
+  fixed_y_mm: null       # 固定 Y 高度；null 时由命令行传入或读取当前 axis3 位置
   settle_time_s: 0.5     # 移动到位后的稳定等待
   allowed_axes: [2, 3]   # 扫描只允许这两个轴
-  max_single_move_mm:    # 单次最大位移上限（mm），由适配器读取，不写死
+  # 单次最大位移上限（mm），由适配器业务层读取，不写死。
+  max_single_move_mm:
     "2": 12.0
     "3": 9.0
+  # 长距离移动的分段步长（mm）：适配器把大移动切成不超过该值的若干小段，
+  # 以满足底层 SMC600Controller 的 MAX_SINGLE_MOVE=5.0 限制。
+  safe_segment_mm:
+    "2": 4.5
+    "3": 4.5
 
 smc600:
   card_no: 0
@@ -28,13 +46,24 @@ smc600:
 camera:
   exposure_ms: 150
   frames: 500
+  save_dtype: uint16
+  core_mode: default      # Micro-Manager 使用默认 Core() 连接
+  retry_count: 3          # 单帧 snap 失败重试次数
+  retry_sleep_s: 0.5      # 重试间隔
 
 image:
   width: 2048
   height: 1544
   pixel_size_mm: 0.00625
   saturation_threshold: 4000   # A>=4000 或 B>=4000 视为无效（晶圆外过曝区）
-  skip_saturation_ratio: 0.95  # 饱和像素占比超过该值的 view 视为无效
+  skip_saturation_ratio: 0.95  # 饱和像素占比超过该值的 view 视为无效，跳过 B
+
+output:
+  root_dir: H:/wafer_scan_runs
+  save_A: true
+  save_B: true
+  save_D: true
+  save_preview_png: true
 
 detector:
   expected_pair_distance_px: 16  # 0.1 mm 对应约 16 px

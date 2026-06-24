@@ -1,0 +1,347 @@
+# TASK: 第一版自动扫描改为 axis2 单行水平扫描
+
+你现在继续在 `AAA_full_dedect` 仓库中工作。当前版本先不要动 axis3，只实现 axis2 单行水平自动扫描拍照。目标是降低现场测试风险：先固定 Y 高度，只沿水平轴 axis2 扫一排，把这一排的 A/B/D 图和 metadata 保存下来。
+
+## 0. 最新决策
+
+用户决定第一版先不动 axis3。
+
+- axis2：水平轴 X，单位 mm，正方向图像向右。
+- axis3：上下轴 Y，单位 mm，但本版本扫描中固定不动。
+- axis2 移动范围：20–60 mm。
+- axis3 移动范围：10–150 mm。
+- Micro-Manager 使用默认 `Core()` 连接。
+- 晶圆中心/当前扫描行由用户现场肉眼设定。
+- 数据保存到 H 盘。
+- 拍照需要程序实现 150 ms × 500 frames 平均，不保存 500 张 raw frame。
+- 每个 view 仍然采用 axis2 +0.1 mm 的小步差分：
+  - A：base x 位置拍平均图；
+  - B：x + 0.1 mm 位置拍平均图；
+  - D = B - A。
+
+本版本的目标不是完整 1/4 晶圆扫描，而是“固定 axis3 的一条水平扫描线”。后续确认稳定后，再扩展到 axis3 多行扫描。
+
+---
+
+## 1. 配置更新
+
+修改 `config/default.yaml`，新增/更新：
+
+```yaml
+runtime:
+  dry_run: true
+  use_mock_stage: true
+  use_mock_camera: true
+
+scan:
+  mode: horizontal_line_axis2_only
+
+stage:
+  axis_x: 2
+  axis_y: 3
+  axis_x_min_mm: 20.0
+  axis_x_max_mm: 60.0
+  axis_y_min_mm: 10.0
+  axis_y_max_mm: 150.0
+  pair_shift_mm: 0.1
+  step_x_mm: 5.0          # 第一版建议先用 5 mm，更安全；稳定后可改 10 mm
+  fixed_y_mm: null        # 运行时由命令行传入，或读取当前 axis3 位置
+  settle_time_s: 0.5
+  safe_segment_mm:
+    "2": 4.5
+    "3": 4.5
+
+camera:
+  exposure_ms: 150
+  frames: 500
+  save_dtype: uint16
+  core_mode: default
+  retry_count: 3
+  retry_sleep_s: 0.5
+
+image:
+  width: 2048
+  height: 1544
+  saturation_threshold: 4000
+  skip_saturation_ratio: 0.95
+
+output:
+  root_dir: H:/wafer_scan_runs
+  save_A: true
+  save_B: true
+  save_D: true
+  save_preview_png: true
+```
+
+说明：
+
+- `step_x_mm` 第一版建议先设 5.0 mm，因为底层 `MAX_SINGLE_MOVE` 是 5 mm，更安全。
+- 如果 StageAdapter 已经实现分段移动，后续可以改成 10.0 mm。
+- `fixed_y_mm` 可以从命令行传入，也可以默认读取当前 axis3 位置。
+- 本版本不自动移动 axis3。
+
+---
+
+## 2. 实现水平单行扫描规划器
+
+新增：
+
+```text
+src/wafer_scanner/scan/line_scan_planner.py
+```
+
+实现：
+
+```python
+def make_axis2_line_views(
+    x_start_mm: float,
+    x_end_mm: float,
+    fixed_y_mm: float,
+    step_x_mm: float,
+    pair_shift_mm: float,
+    axis_x_min_mm: float,
+    axis_x_max_mm: float,
+    axis_y_min_mm: float,
+    axis_y_max_mm: float,
+) -> list[dict]:
+    ...
+```
+
+规则：
+
+1. 生成 x = x_start, x_start + step_x, ... <= x_end。
+2. 每个 view 必须满足：
+   - axis_x_min_mm <= x <= axis_x_max_mm
+   - axis_x_min_mm <= x + pair_shift_mm <= axis_x_max_mm
+   - axis_y_min_mm <= fixed_y_mm <= axis_y_max_mm
+3. 如果 x_start/x_end 超出轴范围，程序可以裁剪到合法范围，但必须打印 warning。
+4. 每个 view 输出：
+
+```python
+{
+  "view_id": int,
+  "stage_x": x,
+  "stage_y": fixed_y_mm,
+  "x_index": int,
+  "x_offset": x - x_start_clipped,
+}
+```
+
+---
+
+## 3. 实现 axis2-only 自动扫描 runner
+
+新增：
+
+```text
+src/wafer_scanner/scan/line_scan_runner.py
+```
+
+命令行示例：
+
+```bash
+PYTHONPATH=src python -m wafer_scanner.scan.line_scan_runner   --config config/default.yaml   --x-start 20   --x-end 60   --fixed-y 80   --run-name test_axis2_line_dryrun
+```
+
+如果 `--fixed-y` 没给：
+
+- mock 模式下可以默认用 config.stage.fixed_y_mm 或 80.0；
+- 真实 stage 模式下可以读取当前 axis3 位置作为 fixed_y，并在日志中明确写出：
+  “axis3 固定在当前位置 y=... mm，本次扫描不移动 axis3。”
+
+流程：
+
+1. 读取 config。
+2. 根据 runtime 选择 MockStage / SMC600StageAdapter。
+3. 根据 runtime 选择 MockCamera / MicroManagerCamera。
+4. 生成 axis2 line view list。
+5. 创建输出文件夹：
+
+```text
+H:/wafer_scan_runs/<run_name>/
+  raw/
+  diff/
+  previews/
+  logs/
+  metadata.csv
+  config_used.yaml
+```
+
+6. 扫描前打印：
+   - x_start, x_end, fixed_y
+   - step_x
+   - pair_shift
+   - view 数量
+   - 预计拍照数量 = view 数量 × 2
+   - 预计纯曝光时间 = view 数量 × 2 × frames × exposure_ms
+
+7. 对每个 view：
+   - move_abs(axis2, stage_x)
+   - 不移动 axis3；只确认 fixed_y 在合法范围
+   - 拍 A，保存 `raw/view_0000_A.tif`
+   - 计算 A 的 sat_ratio_A
+   - 如果 sat_ratio_A > skip_saturation_ratio：
+     - 记录 status = skipped_outside_wafer
+     - 跳过 B
+     - 进入下一个 view
+   - move_abs(axis2, stage_x + pair_shift_mm)
+   - 拍 B，保存 `raw/view_0000_B.tif`
+   - D = B.astype(float32) - A.astype(float32)
+   - 保存 `diff/view_0000_D.tif`
+   - 保存 preview png
+   - 写 metadata.csv
+
+metadata.csv 字段：
+
+```text
+view_id, stage_x, stage_y, x_index, x_offset,
+A_path, B_path, D_path,
+A_min, A_max, A_mean, B_min, B_max, B_mean,
+sat_ratio_A, sat_ratio_B,
+status, error_message
+```
+
+8. 每个 view 用 try/except 包住，失败要记录 metadata。
+9. 支持 Ctrl+C：
+   - 捕获 KeyboardInterrupt；
+   - stage.stop_all()；
+   - close camera/stage；
+   - 保留已写 metadata。
+
+---
+
+## 4. CameraController
+
+如果之前还没完成，请实现：
+
+```text
+src/wafer_scanner/hardware/camera_controller.py
+src/wafer_scanner/hardware/mock_camera.py
+```
+
+`MicroManagerCamera.capture_average()` 必须真正做 frames 次 snap 并平均：
+
+```python
+core.set_exposure(exposure_ms)
+acc = None
+for i in range(frames):
+    core.snap_image()
+    tagged = core.get_tagged_image()
+    h = int(tagged.tags["Height"])
+    w = int(tagged.tags["Width"])
+    img = np.reshape(tagged.pix, (h, w)).astype(np.float32)
+    acc = img if acc is None else acc + img
+avg = acc / frames
+avg_u16 = np.clip(np.rint(avg), 0, 65535).astype(np.uint16)
+```
+
+要求：
+
+- 不保存单帧 raw；
+- 只保存平均图；
+- 每张平均图输出 min/max/mean；
+- max 接近 4095 时 warning；
+- 单帧 snap 失败时 retry，默认 retry_count=3。
+
+---
+
+## 5. 长距离移动分段
+
+如果当前 SMC600StageAdapter 还没有分段移动，请实现：
+
+- 不修改 `axis_control/smc600_controller.py`。
+- 在 adapter 层对 `move_abs` 做分段。
+- 每段不超过 config 中 `safe_segment_mm`。
+- MockStage 也打印分段过程。
+- 但本版本建议 `step_x_mm=5.0`，这样就算分段未完全稳定，也不会大量触发超限。
+
+---
+
+## 6. 测试
+
+新增：
+
+```text
+tests/test_line_scan_planner.py
+tests/test_line_scan_runner_dryrun.py
+tests/test_camera_average_mock.py
+tests/test_segmented_move.py
+```
+
+测试内容：
+
+1. x_start=20, x_end=60, fixed_y=80, step_x=5, pair_shift=0.1 时，生成 view 都在 axis2 20–60 范围内。
+2. 不生成 `stage_x + pair_shift > 60` 的 view。
+3. fixed_y 超出 10–150 时应报错。
+4. MockCamera 返回正确 shape/dtype。
+5. dry-run runner 能完成一条短线，例如 x=20 到 30，只生成 3 个 view。
+
+---
+
+## 7. 不要做的事
+
+- 不要移动 axis3。
+- 不要控制 X-ray。
+- 不要写 GUI。
+- 不要保存 500 张 raw frame。
+- 不要修改 `axis_control/smc600_controller.py`。
+- 不要把 dry_run 改成 false。
+- 不要默认输出到 C 盘或桌面。
+- 不要做完整 1/4 圆扫描；本任务只做 axis2 单行扫描。
+
+---
+
+## 8. 完成后请输出
+
+1. 新增/修改文件列表；
+2. dry-run 运行命令；
+3. axis2-only 单行扫描的预期输出示例；
+4. metadata.csv 字段说明；
+5. 真实机器上切换到真实 stage/camera 前需要改哪些 config；
+6. 预计耗时估算。
+
+---
+
+## 9. 现场建议验证顺序
+
+1. 只测相机平均：
+   - 150 ms × 10 frames；
+   - 150 ms × 100 frames；
+   - 150 ms × 500 frames；
+   - 确认 H 盘保存正常。
+
+2. 只测 axis2：
+   - axis2 +0.1 mm；
+   - axis2 回来；
+   - axis2 从 20 到 25，再回 20。
+
+3. 单 view A/B：
+   - 在某个固定 y；
+   - x=某个已知位置；
+   - 拍 A；
+   - axis2 +0.1；
+   - 拍 B；
+   - 保存 D；
+   - 检查点对。
+
+4. 短线扫描：
+   - x_start=20；
+   - x_end=30；
+   - step_x=5；
+   - fixed_y=当前 y；
+   - 共 3 个 view。
+
+5. 长线扫描：
+   - x_start=20；
+   - x_end=60；
+   - step_x=5；
+   - fixed_y=当前 y。
+
+---
+
+## 10. 仍需现场确认
+
+1. fixed_y 用哪个值？建议先用当前 axis3 位置，不自动移动 axis3。
+2. H 盘路径是否固定为 `H:/wafer_scan_runs`？
+3. 150 ms × 500 frames 是否稳定，有没有 Micro-Manager snap timeout？
+4. x_start/x_end 是否直接用 20–60，还是先用 20–30 做短线测试？

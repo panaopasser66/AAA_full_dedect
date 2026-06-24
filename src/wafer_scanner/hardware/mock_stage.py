@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from wafer_scanner.hardware.segmented_move import plan_segment_targets
+
 
 class MockStage:
     """纯内存运动平台，接口与 SMC600StageAdapter 对齐。"""
@@ -15,6 +17,9 @@ class MockStage:
         self.allowed_axes = set(int(a) for a in stage_cfg.get("allowed_axes", [2, 3]))
         raw_limits = stage_cfg.get("max_single_move_mm", {}) or {}
         self.max_single_move_mm = {int(k): float(v) for k, v in raw_limits.items()}
+        # 长距离移动分段步长（mm），与真实适配器一致。
+        raw_seg = stage_cfg.get("safe_segment_mm", {}) or {}
+        self.safe_segment_mm = {int(k): float(v) for k, v in raw_seg.items()}
         # 所有允许轴初始位置 0.0。
         self.positions = {axis: 0.0 for axis in self.allowed_axes}
         self._opened = False
@@ -45,8 +50,18 @@ class MockStage:
         axis = self._check_axis(axis)
         pos_mm = float(pos_mm)
         before = self.positions[axis]
-        self.positions[axis] = pos_mm
-        print(f"[MockStage] move_abs axis={axis} {before:.4f} -> {pos_mm:.4f} mm (wait={wait})")
+        targets = plan_segment_targets(before, pos_mm, self.safe_segment_mm.get(axis))
+        if len(targets) > 1:
+            print(f"[MockStage] move_abs axis={axis} {before:.4f} -> {pos_mm:.4f} mm "
+                  f"分 {len(targets)} 段 (wait={wait})")
+        prev = before
+        for i, t in enumerate(targets):
+            self.positions[axis] = t
+            if len(targets) > 1:
+                print(f"[MockStage]   段 {i + 1}/{len(targets)}: {prev:.4f} -> {t:.4f} mm")
+            prev = t
+        if len(targets) == 1:
+            print(f"[MockStage] move_abs axis={axis} {before:.4f} -> {pos_mm:.4f} mm (wait={wait})")
 
     def move_rel(self, axis: int, delta_mm: float, wait: bool = True):
         axis = self._check_axis(axis)

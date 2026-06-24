@@ -1,0 +1,1 @@
+python src\wafer_scanner\processing\defect_finder\run_three_position.py   --img0  data\samples\three_position\AVG0.00.tif   --img10 data\samples\three_position\AVG0.10.tif   --img15 data\samples\three_position\AVG0.15.tif   --out   data\results\three_position_new 

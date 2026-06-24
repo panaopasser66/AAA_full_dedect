@@ -8,6 +8,11 @@ dist/
 .venv/
 venv/
 
+# Runtime artifacts
+axis_control/smc600_move_log.csv
+src/axis_control/smc600_move_log.csv
+src/auto_avg/.learnings/
+
 # 运行时产物
 axis_control/smc600_move_log.csv
 

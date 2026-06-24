@@ -243,6 +243,10 @@ class SMC600Controller:
         d.smc_axis_io_status.restype = c_short
         d.smc_get_stop_reason.argtypes = [c_ushort, c_ushort, POINTER(c_long)]
         d.smc_get_stop_reason.restype = c_short
+        d.smc_write_sevon_pin.argtypes = [c_ushort, c_ushort, c_ushort]
+        d.smc_write_sevon_pin.restype = c_short
+        d.smc_read_sevon_pin.argtypes = [c_ushort, c_ushort]
+        d.smc_read_sevon_pin.restype = c_short
 
         d.smc_set_homemode.argtypes = [c_ushort, c_ushort, c_ushort, c_double, c_ushort, c_ushort]
         d.smc_set_homemode.restype = c_short
@@ -373,6 +377,37 @@ class SMC600Controller:
     def set_position_zero(self, axis: int):
         """将当前指令位置计数器清零（用户单位）。"""
         self.set_position(axis, 0.0)
+
+    # ------------------------------------------------------------------ #
+    # 伺服使能输出（SEVON / SRVON）
+    # ------------------------------------------------------------------ #
+    def write_sevon_pin(self, axis: int, on: bool):
+        """设置指定轴伺服使能端口电平。on=True 输出高电平，False 输出低电平。"""
+        self.validate_axis(axis)
+        self._ensure_connected()
+        level = 1 if on else 0
+        self._call(
+            "smc_write_sevon_pin",
+            c_ushort(self.card_no), c_ushort(axis), c_ushort(level),
+        )
+        print(f"[sevon] axis={axis} 输出电平={level}")
+
+    def read_sevon_pin(self, axis: int) -> int:
+        """读取指定轴伺服使能端口电平，返回 0/1。"""
+        self.validate_axis(axis)
+        self._ensure_connected()
+        if self.dry_run:
+            print(f"[DRY_RUN] smc_read_sevon_pin({self.card_no}, {axis})")
+            return 0
+        return int(self.dll.smc_read_sevon_pin(c_ushort(self.card_no), c_ushort(axis)))
+
+    def set_all_sevon(self, on: bool = True) -> dict[int, int]:
+        """批量设置所有已配置轴的伺服使能输出，并返回各轴读回电平。"""
+        levels = {}
+        for axis in sorted(AXIS_CONFIG):
+            self.write_sevon_pin(axis, on)
+            levels[axis] = (1 if on else 0) if self.dry_run else self.read_sevon_pin(axis)
+        return levels
 
     # ------------------------------------------------------------------ #
     # 限位 / 报警状态

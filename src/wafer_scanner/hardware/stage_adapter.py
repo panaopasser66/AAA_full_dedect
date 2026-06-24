@@ -25,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from axis_control.smc600_controller import SMC600Controller  # noqa: E402
+from wafer_scanner.hardware.segmented_move import plan_segment_targets  # noqa: E402
 
 
 class StageError(RuntimeError):
@@ -61,6 +62,11 @@ class SMC600StageAdapter:
         # 单次最大位移（mm），从 config 读取，键可能是字符串或整数。
         raw_limits = stage_cfg.get("max_single_move_mm", {}) or {}
         self.max_single_move_mm = {int(k): float(v) for k, v in raw_limits.items()}
+
+        # 长距离移动的分段步长（mm）。大移动会被切成不超过该值的若干小段，
+        # 以满足底层 SMC600Controller 的 MAX_SINGLE_MOVE 限制（5.0mm）。
+        raw_seg = stage_cfg.get("safe_segment_mm", {}) or {}
+        self.safe_segment_mm = {int(k): float(v) for k, v in raw_seg.items()}
 
         # 底层控制器（真实或 dry_run），此处只构造，open() 时才连接。
         self.controller = SMC600Controller(
@@ -129,8 +135,17 @@ class SMC600StageAdapter:
         axis = self._check_axis(axis)
         pos_mm = float(pos_mm)
         current = self.get_position(axis)
-        self._check_single_move(axis, pos_mm - current)
-        self.controller.move_absolute(axis, pos_mm, wait=wait)
+        # 把大移动切成不超过 safe_segment_mm 的若干段，逐段下发绝对坐标。
+        targets = plan_segment_targets(current, pos_mm, self.safe_segment_mm.get(axis))
+        if len(targets) > 1:
+            print(f"[StageAdapter] move_abs axis={axis} {current:.4f} -> {pos_mm:.4f} mm "
+                  f"分 {len(targets)} 段（每段<= {self.safe_segment_mm.get(axis):g} mm）")
+        prev = current
+        for i, t in enumerate(targets):
+            # 业务层单次位移校验按每一段计算（分段后每段都应远小于上限）。
+            self._check_single_move(axis, t - prev)
+            self.controller.move_absolute(axis, t, wait=wait)
+            prev = t
 
     def move_rel(self, axis: int, delta_mm: float, wait: bool = True):
         axis = self._check_axis(axis)

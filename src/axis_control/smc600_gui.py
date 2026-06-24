@@ -340,8 +340,12 @@ class App(tk.Tk):
         self.btn_conn.grid(row=0, column=9, padx=4)
         self.btn_disc = ttk.Button(top, text="断开", command=self.disconnect, state="disabled")
         self.btn_disc.grid(row=0, column=10, padx=4)
+        self.btn_servo_on = ttk.Button(top, text="全轴使能", command=self.servo_on_all, state="disabled")
+        self.btn_servo_on.grid(row=0, column=11, padx=4)
+        self.btn_servo_off = ttk.Button(top, text="关闭使能", command=self.servo_off_all, state="disabled")
+        self.btn_servo_off.grid(row=0, column=12, padx=4)
         ttk.Button(top, text="■ 全部停止 / 急停", style="Estop.TButton",
-                   command=self.emg).grid(row=0, column=11, padx=12, ipady=2)
+                   command=self.emg).grid(row=0, column=13, padx=12, ipady=2)
 
         # ---- 轴面板 ----
         body = ttk.Frame(self)
@@ -434,6 +438,20 @@ class App(tk.Tk):
         self.worker.submit("cmd", "全部停止 / 急停",
                            lambda w: w.ctrl.stop_all() if w.ctrl and w.ctrl.connected else None)
 
+    def servo_on_all(self):
+        self.submit(
+            "全轴使能(SEVON=1)",
+            lambda w: w.ctrl.set_all_sevon(True),
+        )
+
+    def servo_off_all(self):
+        if not messagebox.askokcancel("关闭使能确认", "确定关闭全部轴伺服使能吗？电机可能失去保持力。"):
+            return
+        self.submit(
+            "关闭全部轴使能(SEVON=0)",
+            lambda w: w.ctrl.set_all_sevon(False),
+        )
+
     # ------------------------------------------------------------------ #
     # 轮询
     # ------------------------------------------------------------------ #
@@ -481,6 +499,8 @@ class App(tk.Tk):
                 self.connected = True
                 self.btn_conn.config(state="disabled")
                 self.btn_disc.config(state="normal")
+                self.btn_servo_on.config(state="normal")
+                self.btn_servo_off.config(state="normal")
                 self.chk_dry.config(state="disabled")
                 msg = "已连接" + ("（仿真）" if payload else "")
                 self.status.set(msg)
@@ -497,6 +517,8 @@ class App(tk.Tk):
             self.connected = False
             self.btn_conn.config(state="normal")
             self.btn_disc.config(state="disabled")
+            self.btn_servo_on.config(state="disabled")
+            self.btn_servo_off.config(state="disabled")
             self.chk_dry.config(state="normal")
             for p in self.panels:
                 p.set_disconnected()
@@ -507,7 +529,10 @@ class App(tk.Tk):
         # 普通命令结果
         if ok:
             self.status.set(desc + " 成功")
-            self.log(f"✓ {desc}", "ok")
+            detail = ""
+            if isinstance(payload, dict):
+                detail = "：" + " ".join(f"轴{k}={v}" for k, v in sorted(payload.items()))
+            self.log(f"✓ {desc}{detail}", "ok")
         else:
             self.status.set(desc + " 失败")
             self.log(f"✗ {desc}：{payload}", "err")
